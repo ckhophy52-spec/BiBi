@@ -1,0 +1,260 @@
+'use client';
+
+import React, { useEffect, useRef, useState } from 'react';
+import { createClient } from '@supabase/supabase-js';
+import {
+  Heart, MessageCircle, Share2, Plus, Home, Search,
+  MessageSquare, User, Music, Send, X, Upload, LogOut, Check
+} from 'lucide-react';
+
+const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+);
+
+export default function HollyApp() {
+  const [user, setUser] = useState<any>(null);
+  const [profile, setProfile] = useState<any>(null);
+  const [tab, setTab] = useState<'feed' | 'discover' | 'inbox' | 'profile'>('feed');
+  const [feedMode, setFeedMode] = useState<'foryou' | 'following'>('foryou');
+  const [videos, setVideos] = useState<any[]>([]);
+  const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
+  const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  // Modals & Drawers
+  const [authOpen, setAuthOpen] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [commentVideo, setCommentVideo] = useState<any>(null);
+  const [comments, setComments] = useState<any[]>([]);
+  const [commentText, setCommentText] = useState('');
+
+  // Auth form
+  const [isSignup, setIsSignup] = useState(true);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [username, setUsername] = useState('');
+  const [authError, setAuthError] = useState('');
+
+  // Upload form
+  const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [caption, setCaption] = useState('');
+  const [soundName, setSoundName] = useState('Original Sound - Holly');
+  const [uploading, setUploading] = useState(false);
+
+  // Discover & Inbox
+  const [searchQuery, setSearchQuery] = useState('');
+  const [creators, setCreators] = useState<any[]>([]);
+  const [chatUser, setChatUser] = useState<any>(null);
+  const [messages, setMessages] = useState<any[]>([]);
+  const [msgInput, setMsgInput] = useState('');
+
+  const videoRefs = useRef<(HTMLVideoElement | null)[]>([]);
+
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => {
+      if (data.session?.user) {
+        setUser(data.session.user);
+        loadUserData(data.session.user.id);
+      }
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null);
+      if (session?.user) loadUserData(session.user.id);
+      else { setProfile(null); setLikedIds(new Set()); setFollowingIds(new Set()); }
+    });
+    loadFeed();
+    loadCreators();
+    return () => listener.subscription.unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    videoRefs.current.forEach((vid, i) => {
+      if (!vid) return;
+      if (i === activeIdx && tab === 'feed') {
+        vid.play().catch(() => {});
+      } else {
+        vid.pause();
+      }
+    });
+  }, [activeIdx, videos, tab]);
+
+  async function loadUserData(uid: string) {
+    const { data: prof } = await supabase.from('profiles').select('*').eq('id', uid).single();
+    if (prof) setProfile(prof);
+    const { data: likes } = await supabase.from('likes').select('video_id').eq('user_id', uid);
+    if (likes) setLikedIds(new Set(likes.map((l) => l.video_id)));
+    const { data: follows } = await supabase.from('follows').select('following_id').eq('follower_id', uid);
+    if (follows) setFollowingIds(new Set(follows.map((f) => f.following_id)));
+  }
+
+  async function loadFeed() {
+    const { data } = await supabase
+      .from('videos')
+      .select('*, profiles(id, username, display_name)')
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (data) setVideos(data);
+  }
+
+  async function loadCreators() {
+    const { data } = await supabase.from('profiles').select('*').limit(30);
+    if (data) setCreators(data);
+  }
+
+  async function handleAuth(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError('');
+    if (isSignup) {
+      const cleanUser = username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '') || `holly_${Date.now().toString().slice(-4)}`;
+      const { error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: { data: { username: cleanUser, display_name: username || cleanUser } },
+      });
+      if (error) return setAuthError(error.message);
+    } else {
+      const { error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) return setAuthError(error.message);
+    }
+    setAuthOpen(false);
+  }
+
+  async function handleUpload(e: React.FormEvent) {
+    e.preventDefault();
+    if (!user || !videoFile) return;
+    setUploading(true);
+    try {
+      const ext = videoFile.name.split('.').pop() || 'mp4';
+      const filePath = `${user.id}/${Date.now()}.${ext}`;
+      const { error: upErr } = await supabase.storage.from('videos').upload(filePath, videoFile);
+      if (upErr) throw upErr;
+
+      const { data: urlData } = supabase.storage.from('videos').getPublicUrl(filePath);
+      const { error: dbErr } = await supabase.from('videos').insert({
+        creator_id: user.id,
+        caption,
+        sound_name: soundName || 'Original Sound',
+        video_url: urlData.publicUrl,
+      });
+      if (dbErr) throw dbErr;
+
+      setVideoFile(null);
+      setCaption('');
+      setUploadOpen(false);
+      setTab('feed');
+      await loadFeed();
+    } catch (err: any) {
+      alert(err.message || 'Upload failed');
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function toggleLike(video: any) {
+    if (!user) return setAuthOpen(true);
+    const isLiked = likedIds.has(video.id);
+    const next = new Set(likedIds);
+    if (isLiked) {
+      next.delete(video.id);
+      setLikedIds(next);
+      await supabase.from('likes').delete().match({ user_id: user.id, video_id: video.id });
+      await supabase.from('videos').update({ likes_count: Math.max(0, (video.likes_count || 1) - 1) }).eq('id', video.id);
+    } else {
+      next.add(video.id);
+      setLikedIds(next);
+      await supabase.from('likes').insert({ user_id: user.id, video_id: video.id });
+      await supabase.from('videos').update({ likes_count: (video.likes_count || 0) + 1 }).eq('id', video.id);
+    }
+    loadFeed();
+  }
+
+  async function toggleFollow(targetId: string) {
+    if (!user) return setAuthOpen(true);
+    if (targetId === user.id) return;
+    const isFol = followingIds.has(targetId);
+    const next = new Set(followingIds);
+    if (isFol) {
+      next.delete(targetId);
+      setFollowingIds(next);
+      await supabase.from('follows').delete().match({ follower_id: user.id, following_id: targetId });
+    } else {
+      next.add(targetId);
+      setFollowingIds(next);
+      await supabase.from('follows').insert({ follower_id: user.id, following_id: targetId });
+    }
+  }
+
+  async function openComments(video: any) {
+    setCommentVideo(video);
+    const { data } = await supabase
+      .from('comments')
+      .select('*, profiles(username)')
+      .eq('video_id', video.id)
+      .order('created_at', { ascending: false });
+    setComments(data || []);
+  }
+
+  async function postComment(e: React.FormEvent) {
+    e.preventDefault();
+    if (!user) return setAuthOpen(true);
+    if (!commentText.trim() || !commentVideo) return;
+    await supabase.from('comments').insert({
+      video_id: commentVideo.id,
+      user_id: user.id,
+      body: commentText.trim(),
+    });
+    await supabase.from('videos').update({ comments_count: (commentVideo.comments_count || 0) + 1 }).eq('id', commentVideo.id);
+    setCommentText('');
+    openComments(commentVideo);
+    loadFeed();
+  }
+
+  async function openChat(other: any) {
+    if (!user) return setAuthOpen(true);
+    setChatUser(other);
+    const { data } = await supabase
+      .from('messages')
+      .select('*')
+      .or(`and(sender_id.eq.${user.id},receiver_id.eq.${other.id}),and(sender_id.eq.${other.id},receiver_id.eq.${user.id})`)
+      .order('created_at', { ascending: true });
+    setMessages(data || []);
+  }
+
+  async function sendDM(e: React.FormEvent) {
+    e.preventDefault();
+    if (!user || !chatUser || !msgInput.trim()) return;
+    await supabase.from('messages').insert({
+      sender_id: user.id,
+      receiver_id: chatUser.id,
+      body: msgInput.trim(),
+    });
+    setMsgInput('');
+    openChat(chatUser);
+  }
+
+  const displayedVideos = feedMode === 'following'
+    ? videos.filter((v) => followingIds.has(v.creator_id))
+    : videos;
+
+  const filteredVideos = videos.filter((v) =>
+    (v.caption || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+    (v.profiles?.username || '').toLowerCase().includes(searchQuery.toLowerCase())
+  );
+
+  return (
+    <div style={{ maxWidth: 480, margin: '0 auto', height: '100dvh', backgroundColor: '#000', position: 'relative', display: 'flex', flexDirection: 'column' }}>
+      {/* FEED TAB */}
+      {tab === 'feed' && (
+        <div style={{ flex: 1, position: 'relative', overflow: 'hidden' }}>
+          {/* Top Bar */}
+          <div style={{ position: 'absolute', top: 16, left: 0, right: 0, zIndex: 20, display: 'flex', justifyContent: 'center', gap: 20, alignItems: 'center' }}>
+            <button onClick={() => setFeedMode('following')} style={{ background: 'none', border: 'none', color: feedMode === 'following' ? '#fff' : '#aaa', fontWeight: feedMode === 'following' ? 800 : 500, fontSize: 16, cursor: 'pointer' }}>Following</button>
+            <span style={{ color: '#444' }}>|</span>
+            <button onClick={() => setFeedMode('foryou')} style={{ background: 'none', border: 'none', color: feedMode === 'foryou' ? '#fff' : '#aaa', fontWeight: feedMode === 'foryou' ? 800 : 500, fontSize: 16, cursor: 'pointer', borderBottom: feedMode === 'foryou' ? '2px solid #ff2d55' : 'none', paddingBottom: 4 }}>For You</button>
+          </div>
+
+          {/* Vertical Snap Scroll */}
+          <div
+            onScroll={(e) => {
+              const el = e.currentTarget;
